@@ -806,12 +806,14 @@ pub fn extract_event_entrants_page(response: &GetEventEntrants) -> Result<Page<E
     Ok(Page { items, total_pages })
 }
 
-/// A user's public profile: the slug behind `start.gg/<slug>` and the tag
-/// they currently play under.
+/// A user's public profile: the slug behind `start.gg/<slug>`, the tag they
+/// currently play under, and the id of their player record. start.gg keys
+/// accounts by user id and competitors by player id; a user has one player.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserProfile {
     pub id: StartGgId,
     pub slug: Option<String>,
+    pub player_id: Option<StartGgId>,
     pub gamer_tag: Option<String>,
     pub prefix: Option<String>,
 }
@@ -824,6 +826,7 @@ pub fn extract_user_profile(response: GetUserProfile) -> Option<UserProfile> {
     Some(UserProfile {
         id: user.id.as_ref().and_then(parse_scalar_id)?,
         slug: user.slug,
+        player_id: player.as_ref().and_then(|p| p.id.as_ref()).and_then(parse_scalar_id),
         gamer_tag: player.as_ref().and_then(|p| p.gamer_tag.clone()),
         prefix: player.and_then(|p| p.prefix).filter(|prefix| !prefix.is_empty()),
     })

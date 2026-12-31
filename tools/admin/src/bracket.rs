@@ -17,7 +17,7 @@ use clap::ValueEnum;
 use crate::{
     confirm, event_label, fetch_tournament,
     fuzzy::{best_tier, MatchTier},
-    register_candidates, resolve_event, AddCandidate, Provider,
+    register_candidates, resolve_event, AddCandidate, Provider, RegisterOptions,
 };
 
 /// The bracket formats the CLI can set on a phase.
@@ -257,8 +257,7 @@ pub async fn run_redemption(
     from: &str,
     to: &str,
     place: i32,
-    dry_run: bool,
-    yes: bool,
+    options: &RegisterOptions<'_>,
 ) -> Result<()> {
     let (slug, header, _participants) = fetch_tournament(provider, tournament).await?;
     let source = resolve_event(&header.events, from)?;
@@ -293,6 +292,7 @@ pub async fn run_redemption(
             [user_id] => candidates.push(AddCandidate {
                 user_id: *user_id,
                 label: format!("{} ({})", entrant.name, ordinal(standing.placement)),
+                attending: true,
             }),
             [] => println!(
                 "  skip {:>3}  {} — no start.gg account; register manually",
@@ -307,7 +307,7 @@ pub async fn run_redemption(
         }
     }
 
-    register_candidates(provider, &slug, &header, candidates, &[target], yes, dry_run).await
+    register_candidates(provider, &slug, &header, candidates, &[target], options).await
 }
 
 /// Resolves a phase needle (numeric id or name fragment) against an event's

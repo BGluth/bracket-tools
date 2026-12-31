@@ -1,0 +1,59 @@
+query AddAttendeeModal($tournamentId: ID!) {
+  tournament(id: $tournamentId) {
+    id
+    events {
+      ...events
+      __typename
+    }
+    registrationOptions {
+      ...registrationOptions
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment events on Event {
+  id
+  name
+  useEventSeeds
+  phases {
+    id
+    name
+    phaseOrder
+    state
+    __typename
+  }
+  phaseGroups {
+    id
+    phaseId
+    displayIdentifier
+    state
+    __typename
+  }
+  videogame {
+    id
+    name
+    __typename
+  }
+  __typename
+}
+
+fragment registrationOptions on RegistrationOption {
+  id
+  name
+  optionType
+  fieldType
+  visible
+  values {
+    id
+    name
+    fee
+    visible
+    additional
+    valueLimit
+    valueConsumed
+    __typename
+  }
+  __typename
+}

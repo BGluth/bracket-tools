@@ -1,0 +1,6 @@
+mutation RegisterPlayer($tournamentId: ID!, $fields: RegisterPlayerData!) {
+  registerPlayer(tournamentId: $tournamentId, fields: $fields) {
+    id
+    __typename
+  }
+}

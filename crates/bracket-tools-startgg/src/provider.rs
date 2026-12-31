@@ -617,8 +617,9 @@ impl<S: Storage> GGProvider<S> {
         Ok(standings)
     }
 
-    /// Fetches a user's public profile (slug and current tag) by numeric id;
-    /// `None` when no such user exists. Bypasses the cache entirely.
+    /// Fetches a user's public profile (slug, player id and current tag) by
+    /// numeric id; `None` when no such user exists. Bypasses the cache
+    /// entirely.
     pub async fn fetch_user_profile(&self, user_id: StartGgId) -> Result<Option<UserProfile>, GGProviderError> {
         let gg_user = gg_id(user_id);
         let data = self

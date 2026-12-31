@@ -1,6 +1,7 @@
-//! A user's public profile by numeric id: slug (the profile URL) and current
-//! tag. Turns a bare user id from `find` into something an operator can
-//! recognise and look up in the start.gg admin UI.
+//! A user's public profile by numeric id: slug (the profile URL), current
+//! tag, and the id of their player record. Turns a bare user id from `find`
+//! into something an operator can recognise and look up in the start.gg
+//! admin UI.
 
 use crate::{scalars::Id, schema::schema};
 
@@ -25,6 +26,7 @@ pub struct User {
 
 #[derive(cynic::QueryFragment, Debug, Clone)]
 pub struct Player {
+    pub id: Option<Id>,
     pub gamer_tag: Option<String>,
     pub prefix: Option<String>,
 }

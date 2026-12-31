@@ -15,6 +15,11 @@ gg-admin roster french-bread-rumble-100 --event singles   # one event's registra
 gg-admin add rust_vitational --event singles --user-id 1808768
 gg-admin add rust_vitational --event singles --user-id 1524176 --user-id 1090798 --dry-run
 
+# With a browser session (see "Web session" below), players who are new to
+# the tournament are registered from here instead of being listed for the UI.
+gg-admin --web-session ~/work/tokens/startgg_web.cookie add rust_vitational --event singles --user-id 1524176 --dry-run
+gg-admin --web-session ~/work/tokens/startgg_web.cookie add rust_vitational --event singles --user-id 1524176 --unpaid
+
 # Fuzzy player search across the saved pool of tournaments, ranked by
 # match quality -> recency -> attendance. Prints user ids ready for
 # `add --user-id`.
@@ -54,6 +59,37 @@ Tournament arguments accept a bare slug, `tournament/slug`, or a full
 start.gg URL. Token resolution: `--token-file` > `$STARTGG_TOKEN` >
 `~/work/tokens/admin_gg.token` > `~/work/tokens/scraper_gg.token`.
 
+## Web session (optional)
+
+The start.gg admin UI adds attendees through the site's own web-app API,
+`www.start.gg/api/-/gql`, which the browser's session cookie authenticates.
+Given that cookie, `add` sends the same request the Add Attendee dialog
+sends, once per player.
+
+- **What it covers:** players with a start.gg account who are not attendees
+  of the tournament yet. Each is registered into the target events' first
+  phase with no pool chosen, marked paid unless `--unpaid` is given. Players
+  who already attend (every `redemption` candidate) are still listed for the
+  admin UI: the request that adds an event to an existing attendee is a
+  different one.
+- **Setting it up:** in the browser, logged in to start.gg, open DevTools →
+  Network, pick any request to `www.start.gg`, and copy the value of its
+  `Cookie` request header into a file readable only by you
+  (`chmod 600`). Pass the file with `--web-session`, or put its path in
+  `$STARTGG_WEB_SESSION`. There is no default location: the web-app API is
+  used only when you name a session.
+- **The cookie is your whole start.gg account.** Anyone holding the file is
+  logged in as you. Keep it out of repositories and chats; logging out in
+  the browser revokes it.
+- **The web-app API is undocumented.** start.gg can change it without
+  notice, and using it this way is outside what the public API terms cover.
+  The request shapes here mirror what the web app sent on 2026-12-31.
+- **A sent registration is confirmed by re-reading the event.** The web API
+  answers a registration that landed with an empty result, so the tool
+  prints `sent`, then `confirmed` once the player shows in the event's
+  entrants. A dry run does not prove the cookie is still valid: what it
+  reads is public.
+
 ## Caveats (public-API limits)
 
 - **Only the token's own account can be registered.** The API's add-attendee
@@ -63,8 +99,8 @@ start.gg URL. Token resolution: `--token-file` > `$STARTGG_TOKEN` >
   with "RegistrationToken not found" (live-verified 2026-10-24, admin token,
   free event). `add` and `redemption` therefore register the token's own
   user and print everyone else as an Add-Attendee list for the start.gg
-  admin UI (Attendees → Add attendee). Players can also register themselves
-  while registration is open.
+  admin UI (Attendees → Add attendee), unless a web session is given (above).
+  Players can also register themselves while registration is open.
 - **The participant roster lags.** `Tournament.participants` is served from
   a search index that trails writes by several minutes; `Event.entrants` is
   immediate. Write verification uses entrants for that reason, and a

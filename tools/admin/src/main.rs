@@ -5,7 +5,8 @@
 //!   to *change* payment state — marking paid stays in the start.gg admin UI.
 //! - `add`: register a start.gg user into events of a tournament via the registration-token flow. The public API completes this only for
 //!   the token's OWN account (the invite token it mints for another user can't be redeemed by the admin — live-verified 2026-10-24); other
-//!   players are printed as an Add-Attendee list for the admin UI.
+//!   players are printed as an Add-Attendee list for the admin UI. With `--web-session`, players new to the tournament are registered
+//!   through start.gg's web-app API instead (see `web.rs`).
 //! - `find`: fuzzy-search a player across a saved pool of tournaments (there is no global player search in the public API), ranked by match
 //!   quality, then recency, then attendance. The pool lives in `~/.config/bracket-tools/find-pool.toml`, grows automatically with every
 //!   tournament the tool touches, and `pool scan` adds a whole series (same owner, same slug stem) in one go. Past tournaments' rosters are
@@ -16,6 +17,7 @@
 mod bracket;
 mod fuzzy;
 mod store;
+mod web;
 
 use std::{
     cmp::Reverse,
@@ -24,7 +26,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     str::FromStr,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -34,11 +36,13 @@ use bracket_tools_startgg::{
 };
 use chrono::DateTime;
 use clap::{Parser, Subcommand};
+use tokio::time::sleep;
 
 use crate::{
     bracket::{run_phase_create, run_phase_delete, run_phase_set, run_phases, run_redemption, run_seed, run_standings, BracketKind},
     fuzzy::{best_tier, MatchTier},
     store::CachedRoster,
+    web::{RegistrationSetup, WebPlayer, WebSession},
 };
 
 type Provider = GGProvider<NullStorage>;
@@ -47,6 +51,9 @@ type Provider = GGProvider<NullStorage>;
 /// and start.gg rejects queries it deems too complex.
 const ROSTER_PAGE_SIZE: i32 = 50;
 const TOKEN_FALLBACK_PATHS: [&str; 2] = ["~/work/tokens/admin_gg.token", "~/work/tokens/scraper_gg.token"];
+const WEB_SESSION_ENV: &str = "STARTGG_WEB_SESSION";
+/// Web registrations go out one at a time with a gap, about as fast as an operator clicking through the Add Attendee dialog.
+const WEB_REGISTRATION_PAUSE: Duration = Duration::from_millis(750);
 const FIND_RESULT_CAP: usize = 15;
 /// A tournament this far in the past no longer gains registrations, so its
 /// cached roster is served without a refetch.
@@ -60,6 +67,13 @@ struct Cli {
     /// ~/work/tokens/admin_gg.token, then ~/work/tokens/scraper_gg.token.
     #[arg(long, global = true)]
     token_file: Option<PathBuf>,
+
+    /// File holding your start.gg browser session: the value of the `Cookie`
+    /// header your browser sends to www.start.gg. With it, `add` registers
+    /// players who are new to the tournament through start.gg's web-app API,
+    /// the one the admin UI uses. Fallback: the path in $STARTGG_WEB_SESSION.
+    #[arg(long, global = true)]
+    web_session: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -92,6 +106,9 @@ enum Command {
         /// (repeatable; e.g. from `find`)
         #[arg(long)]
         user_id: Vec<u64>,
+        /// Register them with the venue and event fees unpaid (web session only)
+        #[arg(long)]
+        unpaid: bool,
         /// Show the plan and stop
         #[arg(long)]
         dry_run: bool,
@@ -266,6 +283,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let token = resolve_token(cli.token_file.as_deref())?;
     let provider = GGProvider::builder(token).page_size(ROSTER_PAGE_SIZE).build()?;
+    let web = resolve_web_session(cli.web_session.as_deref())?;
 
     match cli.command {
         Command::Roster { tournament, unpaid, event } => run_roster(&provider, &tournament, unpaid, event.as_deref()).await,
@@ -274,9 +292,18 @@ async fn main() -> Result<()> {
             queries,
             event,
             user_id,
+            unpaid,
             dry_run,
             yes,
-        } => run_add(&provider, &tournament, &queries, &event, &user_id, dry_run, yes).await,
+        } => {
+            let options = RegisterOptions {
+                web: web.as_ref(),
+                paid: !unpaid,
+                dry_run,
+                yes,
+            };
+            run_add(&provider, &tournament, &queries, &event, &user_id, &options).await
+        }
         Command::Find {
             query,
             tournaments,
@@ -329,7 +356,15 @@ async fn main() -> Result<()> {
             place,
             dry_run,
             yes,
-        } => run_redemption(&provider, &tournament, &from, &to, place, dry_run, yes).await,
+        } => {
+            let options = RegisterOptions {
+                web: web.as_ref(),
+                paid: true,
+                dry_run,
+                yes,
+            };
+            run_redemption(&provider, &tournament, &from, &to, place, &options).await
+        }
     }
 }
 
@@ -389,15 +424,47 @@ async fn fetch_tournament(provider: &Provider, tournament: &str) -> Result<(Stri
     Ok((slug, header, participants))
 }
 
-/// One player to register: the user id the mutation takes and how to show them.
+/// One player to register: the user id the public API takes, how to show
+/// them, and whether they are already an attendee of the tournament.
 struct AddCandidate {
     user_id: StartGgId,
     label: String,
+    attending: bool,
 }
 
 /// One registration to perform: the candidate and the target events they are
 /// not in yet.
 type Registration = (AddCandidate, Vec<StartGgId>);
+
+/// The operator's choices for one registration run.
+struct RegisterOptions<'a> {
+    /// Registers players new to the tournament; without it they are listed
+    /// for the admin UI.
+    web: Option<&'a WebSession>,
+    /// Whether a web registration marks the venue and event fees paid.
+    paid: bool,
+    dry_run: bool,
+    yes: bool,
+}
+
+/// Where each planned registration can be carried out.
+#[derive(Default)]
+struct RoutedRegistrations {
+    /// The token's own account, which the public API registers.
+    own: Vec<Registration>,
+    /// Players new to the tournament, when a web session is at hand.
+    web: Vec<Registration>,
+    /// Everyone else: the operator adds them in the admin UI.
+    admin_ui: Vec<Registration>,
+}
+
+/// The web registrations of one run: the tournament's setup, and each
+/// registration with the player record it names.
+struct WebPlan {
+    tournament_id: StartGgId,
+    setup: RegistrationSetup,
+    players: Vec<(Registration, WebPlayer)>,
+}
 
 async fn run_add(
     provider: &Provider,
@@ -405,8 +472,7 @@ async fn run_add(
     queries: &[String],
     events: &[String],
     user_ids: &[u64],
-    dry_run: bool,
-    yes: bool,
+    options: &RegisterOptions<'_>,
 ) -> Result<()> {
     if queries.is_empty() && user_ids.is_empty() {
         bail!("give tags to search for and/or --user-id values (see `gg-admin find`)");
@@ -421,14 +487,19 @@ async fn run_add(
     for id in user_ids {
         // An outsider's tag comes from their profile, so the operator can
         // recognise who is about to be added (or find them in the admin UI).
-        let label = match participants.iter().find(|p| p.user_id == Some(*id)) {
+        let attendee = participants.iter().find(|p| p.user_id == Some(*id));
+        let label = match attendee {
             Some(known) => display_tag(known),
             None => provider
                 .fetch_user_profile(*id)
                 .await?
                 .map_or_else(|| format!("user {id} (no such start.gg user)"), |profile| profile_label(&profile)),
         };
-        candidates.push(AddCandidate { user_id: *id, label });
+        candidates.push(AddCandidate {
+            user_id: *id,
+            label,
+            attending: attendee.is_some(),
+        });
     }
     for query in queries {
         let found = resolve_participant(&participants, query)?;
@@ -441,10 +512,11 @@ async fn run_add(
         candidates.push(AddCandidate {
             user_id,
             label: display_tag(found),
+            attending: true,
         });
     }
 
-    register_candidates(provider, &slug, &header, candidates, &targets, yes, dry_run).await
+    register_candidates(provider, &slug, &header, candidates, &targets, options).await
 }
 
 /// The shared write path of `add` and `redemption`: skips candidates already
@@ -456,15 +528,16 @@ async fn run_add(
 /// `registerForTournament` looks that token up under the *calling* user, so
 /// redeeming someone else's answers "RegistrationToken not found" (live-
 /// verified 2026-10-24). Other players are therefore listed for the admin
-/// UI's Add Attendee rather than attempted.
+/// UI's Add Attendee rather than attempted, unless a web session is given:
+/// that registers the ones who are new to the tournament, the one case the
+/// Add Attendee dialog's request is known to cover.
 async fn register_candidates(
     provider: &Provider,
     slug: &str,
     header: &AdminTournament,
     candidates: Vec<AddCandidate>,
     targets: &[&AdminEvent],
-    yes: bool,
-    dry_run: bool,
+    options: &RegisterOptions<'_>,
 ) -> Result<()> {
     let entered = entered_user_ids(provider, targets.iter().map(|e| e.id)).await?;
     let mut plan: Vec<Registration> = Vec::new();
@@ -486,24 +559,19 @@ async fn register_candidates(
     }
 
     let me = current_user(provider, header).await?;
-    let (mine, others): (Vec<Registration>, Vec<Registration>) = plan.into_iter().partition(|(c, _)| Some(c.user_id) == me);
-    if !others.is_empty() {
-        println!("needs the start.gg admin UI (Attendees -> Add attendee) — the public API only registers the token's own account:");
-        for (candidate, to_add) in &others {
-            println!(
-                "  * {} (user {}) -> {}",
-                candidate.label,
-                candidate.user_id,
-                event_names(header, to_add)
-            );
-        }
-    }
-    if mine.is_empty() {
+    let routed = route_registrations(plan, me, options.web.is_some());
+    print_admin_ui_list(header, &routed.admin_ui, options.web.is_some());
+    let web_plan = match options.web {
+        Some(web) if !routed.web.is_empty() => Some(prepare_web_plan(provider, web, header, routed.web).await?),
+        _ => None,
+    };
+    let web_players = web_plan.as_ref().map_or(&[][..], |plan| plan.players.as_slice());
+    if routed.own.is_empty() && web_players.is_empty() {
         return Ok(());
     }
 
     println!("plan: on {}:", header.name.as_deref().unwrap_or(slug));
-    for (candidate, to_add) in &mine {
+    for (candidate, to_add) in &routed.own {
         println!(
             "  + {} (user {}) -> {}",
             candidate.label,
@@ -511,17 +579,160 @@ async fn register_candidates(
             event_names(header, to_add)
         );
     }
-    if dry_run {
+    if let Some(plan) = &web_plan {
+        print_web_plan(header, plan, options.paid);
+    }
+    if options.dry_run {
         println!("dry run: nothing written.");
         return Ok(());
     }
-    if !yes && !confirm(&format!("register {} player(s)?", mine.len()))? {
+    let count = routed.own.len() + web_players.len();
+    if !options.yes && !confirm(&format!("register {count} player(s)?"))? {
         println!("aborted.");
         return Ok(());
     }
 
+    let mut failures = register_own_account(provider, &routed.own).await;
+    if let (Some(web), Some(plan)) = (options.web, &web_plan) {
+        failures += register_through_web(web, plan, options.paid).await;
+    }
+
+    let written: Vec<&Registration> = routed
+        .own
+        .iter()
+        .chain(web_players.iter().map(|(registration, _)| registration))
+        .collect();
+    verify_registrations(provider, header, &written).await?;
+    if failures > 0 {
+        bail!("{failures} registration(s) failed — see above");
+    }
+
+    Ok(())
+}
+
+/// Sorts the plan by who can carry each registration out: the public API
+/// (the token's own account), the web session (players new to the
+/// tournament), or the operator in the admin UI.
+fn route_registrations(plan: Vec<Registration>, me: Option<StartGgId>, web_session: bool) -> RoutedRegistrations {
+    let mut routed = RoutedRegistrations::default();
+    for registration in plan {
+        let candidate = &registration.0;
+        let route = if Some(candidate.user_id) == me {
+            &mut routed.own
+        } else if web_session && !candidate.attending {
+            &mut routed.web
+        } else {
+            &mut routed.admin_ui
+        };
+        route.push(registration);
+    }
+
+    routed
+}
+
+fn print_admin_ui_list(header: &AdminTournament, registrations: &[Registration], web_session: bool) {
+    if registrations.is_empty() {
+        return;
+    }
+    if web_session {
+        println!(
+            "needs the start.gg admin UI (Attendees -> the attendee -> events) — already attending; the web session only registers \
+             players new to the tournament:"
+        );
+    } else {
+        println!(
+            "needs the start.gg admin UI (Attendees -> Add attendee) — the public API only registers the token's own account \
+             (--web-session registers players new to the tournament from here):"
+        );
+    }
+    for (candidate, to_add) in registrations {
+        println!(
+            "  * {} (user {}) -> {}",
+            candidate.label,
+            candidate.user_id,
+            event_names(header, to_add)
+        );
+    }
+}
+
+/// Loads everything the web registrations need before anything is written,
+/// so the plan shows the exact player records: the tournament's pass and
+/// phases, and each candidate's player. These reads work without a valid
+/// session, so a dry run does not prove the cookie is still good.
+async fn prepare_web_plan(
+    provider: &Provider,
+    web: &WebSession,
+    header: &AdminTournament,
+    registrations: Vec<Registration>,
+) -> Result<WebPlan> {
+    let tournament_id = header
+        .id
+        .ok_or_else(|| anyhow!("the tournament's id is unknown, so the web session cannot register into it"))?;
+    let setup = web.registration_setup(tournament_id).await?;
+
+    let mut players = Vec::new();
+    for registration in registrations {
+        let (candidate, to_add) = &registration;
+        if let Some(event_id) = to_add.iter().find(|id| setup.first_phase(**id).is_none()) {
+            bail!(
+                "{} has no phase yet; create one before registering players into it",
+                event_name_by_id(header, *event_id)
+            );
+        }
+        let profile = provider
+            .fetch_user_profile(candidate.user_id)
+            .await?
+            .ok_or_else(|| anyhow!("{}: no such start.gg user", candidate.label))?;
+        let player = web_player(profile)
+            .ok_or_else(|| anyhow!("{} (user {}) has no player record to register", candidate.label, candidate.user_id))?;
+        players.push((registration, player));
+    }
+
+    Ok(WebPlan {
+        tournament_id,
+        setup,
+        players,
+    })
+}
+
+/// The player record behind an account: the web registration names the
+/// player, not the user.
+fn web_player(profile: UserProfile) -> Option<WebPlayer> {
+    Some(WebPlayer {
+        id: profile.player_id?,
+        gamer_tag: profile.gamer_tag?,
+        prefix: profile.prefix,
+    })
+}
+
+fn print_web_plan(header: &AdminTournament, plan: &WebPlan, paid: bool) {
+    let payment = if paid { "paid" } else { "unpaid" };
+    for ((candidate, to_add), player) in &plan.players {
+        let placements: Vec<String> = to_add
+            .iter()
+            .map(|event_id| {
+                let phase = plan.setup.first_phase(*event_id).map_or_else(
+                    || "?".to_string(),
+                    |phase| phase.name.clone().unwrap_or_else(|| phase.id.to_string()),
+                );
+                format!("{} [{phase}]", event_name_by_id(header, *event_id))
+            })
+            .collect();
+        println!(
+            "  + {} (user {}, player {}) -> {}, {payment} — web session",
+            candidate.label,
+            candidate.user_id,
+            player.id,
+            placements.join(", ")
+        );
+    }
+}
+
+/// Registers the token's own account through the public API; returns how
+/// many registrations failed.
+async fn register_own_account(provider: &Provider, own: &[Registration]) -> usize {
     let mut failures = 0;
-    for (candidate, to_add) in &mine {
+    for (candidate, to_add) in own {
         match provider.admin_register_user(candidate.user_id, to_add).await {
             Ok(registered) => println!(
                 "  ok    {} -> participant {} ({})",
@@ -536,17 +747,33 @@ async fn register_candidates(
         }
     }
 
-    verify_registrations(provider, header, &mine).await?;
-    if failures > 0 {
-        bail!("{failures} registration(s) failed — see above");
+    failures
+}
+
+/// Sends the web registrations one at a time; returns how many start.gg
+/// reported an error for. "sent" is not "landed": the reply carries no
+/// result either way, so the entrant re-read that follows is the check.
+async fn register_through_web(web: &WebSession, plan: &WebPlan, paid: bool) -> usize {
+    let mut failures = 0;
+    for (index, ((candidate, to_add), player)) in plan.players.iter().enumerate() {
+        if index > 0 {
+            sleep(WEB_REGISTRATION_PAUSE).await;
+        }
+        match web.register_player(plan.tournament_id, &plan.setup, player, to_add, paid).await {
+            Ok(()) => println!("  sent  {}", candidate.label),
+            Err(err) => {
+                failures += 1;
+                println!("  FAIL  {}: {err:#}", candidate.label);
+            }
+        }
     }
 
-    Ok(())
+    failures
 }
 
 /// Re-reads the target events' entrants so the operator sees which writes
 /// landed (entrants are immediate; the participant roster lags by minutes).
-async fn verify_registrations(provider: &Provider, header: &AdminTournament, plan: &[Registration]) -> Result<()> {
+async fn verify_registrations(provider: &Provider, header: &AdminTournament, plan: &[&Registration]) -> Result<()> {
     let event_ids: HashSet<StartGgId> = plan.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
     let entered = entered_user_ids(provider, event_ids.into_iter()).await?;
 
@@ -1068,6 +1295,17 @@ fn resolve_token(flag: Option<&Path>) -> Result<GGRestToken> {
     );
 }
 
+/// The browser session for web registrations, when the operator names one:
+/// `--web-session`, else the path in `$STARTGG_WEB_SESSION`. Never looked up
+/// in a default location, so the web-app API is only used when asked for.
+fn resolve_web_session(flag: Option<&Path>) -> Result<Option<WebSession>> {
+    let path = flag
+        .map(Path::to_path_buf)
+        .or_else(|| env::var_os(WEB_SESSION_ENV).map(PathBuf::from));
+
+    path.map(|path| WebSession::from_file(&path)).transpose()
+}
+
 fn token_from_file(path: &Path) -> Result<GGRestToken> {
     let raw = std::fs::read_to_string(path).with_context(|| format!("reading token file {}", path.display()))?;
     GGRestToken::from_str(raw.trim()).map_err(|e| anyhow!("invalid token in {}: {e}", path.display()))
@@ -1082,12 +1320,39 @@ fn expand_home(path: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use bracket_tools_startgg::{AdminEvent, AdminParticipant};
+    use bracket_tools_startgg::{AdminEvent, AdminParticipant, UserProfile};
 
     use super::{
-        bare_slug, cache_usable, display_tag, event_short, normalize_tournament_slug, resolve_event, resolve_participant, series_stem,
-        ROSTER_FROZEN_AFTER_SECS,
+        bare_slug, cache_usable, display_tag, event_short, normalize_tournament_slug, resolve_event, resolve_participant,
+        route_registrations, series_stem, web_player, AddCandidate, Registration, ROSTER_FROZEN_AFTER_SECS,
     };
+    use crate::web::WebPlayer;
+
+    const TOKEN_OWNER: u64 = 1;
+    const NEWCOMER: u64 = 2;
+    const ATTENDEE: u64 = 3;
+
+    fn registration(user_id: u64, attending: bool) -> Registration {
+        let candidate = AddCandidate {
+            user_id,
+            label: format!("user {user_id}"),
+            attending,
+        };
+
+        (candidate, vec![10])
+    }
+
+    fn routed_user_ids(registrations: &[Registration]) -> Vec<u64> {
+        registrations.iter().map(|(candidate, _)| candidate.user_id).collect()
+    }
+
+    fn mixed_plan() -> Vec<Registration> {
+        vec![
+            registration(TOKEN_OWNER, false),
+            registration(NEWCOMER, false),
+            registration(ATTENDEE, true),
+        ]
+    }
 
     fn event(id: u64, short: &str, name: &str) -> AdminEvent {
         AdminEvent {
@@ -1108,6 +1373,51 @@ mod tests {
             user_slug: None,
             event_ids: vec![],
         }
+    }
+
+    #[test]
+    fn a_web_session_takes_only_players_new_to_the_tournament() {
+        let routed = route_registrations(mixed_plan(), Some(TOKEN_OWNER), true);
+
+        assert_eq!(routed_user_ids(&routed.own), [TOKEN_OWNER]);
+        assert_eq!(routed_user_ids(&routed.web), [NEWCOMER]);
+        assert_eq!(routed_user_ids(&routed.admin_ui), [ATTENDEE]);
+    }
+
+    #[test]
+    fn without_a_web_session_everyone_else_goes_to_the_admin_ui() {
+        let routed = route_registrations(mixed_plan(), Some(TOKEN_OWNER), false);
+
+        assert_eq!(routed_user_ids(&routed.own), [TOKEN_OWNER]);
+        assert!(routed.web.is_empty());
+        assert_eq!(routed_user_ids(&routed.admin_ui), [NEWCOMER, ATTENDEE]);
+    }
+
+    #[test]
+    fn a_web_player_needs_a_player_record_and_a_tag() {
+        let profile = UserProfile {
+            id: NEWCOMER,
+            slug: Some("user/abc123".to_string()),
+            player_id: Some(77),
+            gamer_tag: Some("Zelda".to_string()),
+            prefix: None,
+        };
+
+        assert_eq!(
+            web_player(profile.clone()),
+            Some(WebPlayer {
+                id: 77,
+                gamer_tag: "Zelda".to_string(),
+                prefix: None,
+            })
+        );
+        assert_eq!(
+            web_player(UserProfile {
+                player_id: None,
+                ..profile
+            }),
+            None
+        );
     }
 
     #[test]
